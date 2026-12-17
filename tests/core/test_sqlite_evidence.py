@@ -5,10 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 
-from chronoforensics.contracts.enums import EvidenceIntegrityStatus
-from chronoforensics.core.evidence_registry import EvidenceRegistry
+import pytest
+
+from chronoforensics.contracts.enums import EvidenceIntegrityStatus, StorageOrigin
+from chronoforensics.core.evidence_registry import EvidenceRegistry, WalClassificationStatus
 from chronoforensics.core.integrity import OperationOutcome, calculate_sha256
 from chronoforensics.core.sqlite_evidence import (
+    _copy_and_verify_into_view,
     acquire_sqlite_group,
     create_main_baseline_view,
     create_wal_aware_view,
@@ -75,10 +78,14 @@ def test_sqlite_group_acquisition_and_dual_view_isolation(tmp_path: Path) -> Non
     assert grp.outcome is OperationOutcome.SUCCESS
     assert grp.group_stable is True
     assert grp.wal_status is EvidenceIntegrityStatus.VERIFIED
+    assert grp.wal_classification_status is WalClassificationStatus.PRESENT_UNINTERPRETED
     assert grp.shm_status is EvidenceIntegrityStatus.VERIFIED
     assert grp.main_result.acquired_artifact is not None
     assert grp.wal_result is not None and grp.wal_result.acquired_artifact is not None
+    assert grp.wal_result.acquired_artifact.storage_origin is StorageOrigin.FILESYSTEM_ARTIFACT
     assert grp.shm_result is not None and grp.shm_result.acquired_artifact is not None
+    assert grp.group_record is not None
+    assert grp.group_record.wal_classification_status is WalClassificationStatus.PRESENT_UNINTERPRETED
 
     acq_main_path = Path(grp.main_result.destination_path)
     acq_wal_path = Path(grp.wal_result.destination_path)
@@ -154,6 +161,7 @@ def test_sqlite_inspection_failure_handling(tmp_path: Path) -> None:
     grp = acquire_sqlite_group(corrupt, acq_dir, create_dest_dir=True)
     assert grp.outcome is OperationOutcome.SUCCESS
     assert grp.wal_status is EvidenceIntegrityStatus.ABSENT_UNOBSERVED
+    assert grp.wal_classification_status is WalClassificationStatus.ABSENT_UNOBSERVED
     assert grp.shm_status is EvidenceIntegrityStatus.ABSENT_UNOBSERVED
     assert grp.main_result.acquired_artifact is not None
 
@@ -186,7 +194,69 @@ def test_partial_sqlite_group_acquisition_when_wal_fails(tmp_path: Path) -> None
     assert grp.wal_result is not None
     assert grp.wal_result.outcome is OperationOutcome.FAILED
     assert grp.wal_status is EvidenceIntegrityStatus.FAILED
+    assert grp.wal_classification_status is WalClassificationStatus.UNREADABLE_OR_FAILED
     assert grp.shm_status is EvidenceIntegrityStatus.VERIFIED
     assert grp.group_record is not None
     assert grp.group_record.wal_artifact_id is None
+    assert grp.group_record.wal_classification_status is WalClassificationStatus.UNREADABLE_OR_FAILED
     assert grp.group_record.shm_artifact_id is not None
+
+
+def test_view_validation_and_corrupted_view_copy_cleanup(tmp_path: Path) -> None:
+    orig_dir = tmp_path / "originals"
+    acq_dir = tmp_path / "acquired"
+    orig_db, orig_wal, orig_shm = _create_synthetic_wal_triad(orig_dir)
+    grp = acquire_sqlite_group(orig_db, acq_dir, create_dest_dir=True)
+    assert grp.main_result.acquired_artifact is not None
+    assert grp.wal_result is not None and grp.wal_result.acquired_artifact is not None
+    assert grp.shm_result is not None and grp.shm_result.acquired_artifact is not None
+
+    # Reject wrong origin / mismatched sidecar filename in create_wal_aware_view
+    bad_wal_dir = tmp_path / "bad_wal_view"
+    with pytest.raises(ValueError):
+        create_wal_aware_view(
+            acquired_main_path=Path(grp.main_result.destination_path),
+            acquired_main_artifact=grp.main_result.acquired_artifact,
+            wal_view_dir=bad_wal_dir,
+            acquired_wal_path=Path(grp.main_result.destination_path),
+            acquired_wal_artifact=grp.main_result.acquired_artifact,
+            create_dir=True,
+        )
+
+    # Corrupt acquired copy relative to expected SHA-256 -> _copy_and_verify_into_view unlinks partial copy
+    tampered_file = tmp_path / "tampered.db"
+    tampered_file.write_bytes(b"corrupted-bytes")
+    clean_dir = tmp_path / "clean_view"
+    clean_dir.mkdir()
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        _copy_and_verify_into_view(
+            tampered_file,
+            clean_dir,
+            grp.main_result.acquired_artifact,
+        )
+    assert not (clean_dir / grp.main_result.acquired_artifact.logical_name).exists()
+
+    # Corrupt WAL header must not report wal_interpreted=True
+    corrupt_wal_dir = tmp_path / "corrupt_wal_case"
+    corrupt_wal_acq = tmp_path / "corrupt_wal_acq"
+    corrupt_wal_view = tmp_path / "corrupt_wal_view"
+    corrupt_wal_dir.mkdir()
+    (corrupt_wal_dir / "synthetic.db").write_bytes(orig_db.read_bytes())
+    (corrupt_wal_dir / "synthetic.db-wal").write_bytes(b"NOT_A_WAL_HEADER" * 4)
+    corrupt_grp = acquire_sqlite_group(
+        corrupt_wal_dir / "synthetic.db",
+        corrupt_wal_acq,
+        create_dest_dir=True,
+    )
+    assert corrupt_grp.main_result.acquired_artifact is not None
+    assert corrupt_grp.wal_result is not None and corrupt_grp.wal_result.acquired_artifact is not None
+    cview = create_wal_aware_view(
+        acquired_main_path=Path(corrupt_grp.main_result.destination_path),
+        acquired_main_artifact=corrupt_grp.main_result.acquired_artifact,
+        wal_view_dir=corrupt_wal_view,
+        acquired_wal_path=Path(corrupt_grp.wal_result.destination_path),
+        acquired_wal_artifact=corrupt_grp.wal_result.acquired_artifact,
+        create_dir=True,
+    )
+    cinsp = inspect_sqlite_view(cview)
+    assert cinsp.wal_interpreted is False

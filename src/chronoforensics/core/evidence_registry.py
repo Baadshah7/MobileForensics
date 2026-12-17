@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 import os
 from pathlib import Path
 import stat
@@ -37,6 +38,19 @@ class DuplicateRegistrationError(ValueError):
 
 class RegistryConsistencyError(ValueError):
     """Raised when registered artifacts or sidecar relationships are inconsistent."""
+
+
+class WalClassificationStatus(str, Enum):
+    """Neutral WAL interpretation state before frame-level commit-boundary parsing.
+
+    WP4.2 does not reconstruct WAL transactions or commit boundaries, so an
+    observed raw ``-wal`` file is classified neutrally as ``PRESENT_UNINTERPRETED``
+    rather than claiming all frames are committed or uncommitted.
+    """
+
+    ABSENT_UNOBSERVED = "ABSENT_UNOBSERVED"
+    PRESENT_UNINTERPRETED = "PRESENT_UNINTERPRETED"
+    UNREADABLE_OR_FAILED = "UNREADABLE_OR_FAILED"
 
 
 def expected_sidecar_names(main_db_name: str) -> tuple[str, str]:
@@ -89,6 +103,9 @@ class SqliteGroupRecord:
     shm_artifact_id: str | None = None
     wal_status: EvidenceIntegrityStatus = EvidenceIntegrityStatus.ABSENT_UNOBSERVED
     shm_status: EvidenceIntegrityStatus = EvidenceIntegrityStatus.ABSENT_UNOBSERVED
+    wal_classification_status: WalClassificationStatus = (
+        WalClassificationStatus.ABSENT_UNOBSERVED
+    )
     present_roles: tuple[str, ...] = ("main",)
     relationship_notes: tuple[str, ...] = ()
 
@@ -96,11 +113,17 @@ class SqliteGroupRecord:
         validate_identifier(self.main_artifact_id, expected_prefix="art_")
         if not isinstance(self.main_logical_name, str) or not self.main_logical_name.strip():
             raise ValueError("main_logical_name must be a non-empty string.")
+        if not isinstance(self.wal_classification_status, WalClassificationStatus):
+            raise TypeError("wal_classification_status must be a WalClassificationStatus.")
         if self.wal_artifact_id is not None:
             validate_identifier(self.wal_artifact_id, expected_prefix="art_")
             if self.wal_status == EvidenceIntegrityStatus.ABSENT_UNOBSERVED:
                 raise RegistryConsistencyError(
                     "Present wal_artifact_id cannot have wal_status=ABSENT_UNOBSERVED."
+                )
+            if self.wal_classification_status == WalClassificationStatus.ABSENT_UNOBSERVED:
+                raise RegistryConsistencyError(
+                    "Present wal_artifact_id cannot have wal_classification_status=ABSENT_UNOBSERVED."
                 )
         elif self.wal_status == EvidenceIntegrityStatus.VERIFIED:
             raise RegistryConsistencyError(
@@ -133,6 +156,7 @@ class EvidenceRegistry:
         self._artifacts: dict[str, Artifact] = {}
         self._working_copy_index: dict[str, str] = {}
         self._sqlite_groups: dict[str, SqliteGroupRecord] = {}
+        self._claimed_sidecars: dict[str, str] = {}
 
     def register_artifact(self, artifact: Artifact) -> Artifact:
         """Register an ``Artifact`` while preventing duplicate or conflicting entries."""
@@ -185,12 +209,14 @@ class EvidenceRegistry:
         shm_artifact: Artifact | None = None,
         wal_status: EvidenceIntegrityStatus | None = None,
         shm_status: EvidenceIntegrityStatus | None = None,
+        wal_classification_status: WalClassificationStatus | None = None,
         require_same_source_dir: bool = True,
     ) -> SqliteGroupRecord:
         """Register a SQLite main database and its observed sidecar relationships.
 
         Absent WAL or SHM files are recorded explicitly as ``ABSENT_UNOBSERVED``
-        without fabricating synthetic sidecar ``Artifact`` entries.
+        without fabricating synthetic sidecar ``Artifact`` entries. Observed
+        unparsed WAL files default to neutral ``WalClassificationStatus.PRESENT_UNINTERPRETED``.
         """
         if not isinstance(main_artifact, Artifact):
             raise TypeError("main_artifact must be an Artifact.")
@@ -226,6 +252,14 @@ class EvidenceRegistry:
                 else EvidenceIntegrityStatus.ABSENT_UNOBSERVED
             )
         )
+        if wal_classification_status is not None:
+            resolved_wal_class = wal_classification_status
+        elif wal_artifact is not None:
+            resolved_wal_class = WalClassificationStatus.PRESENT_UNINTERPRETED
+        elif resolved_wal_status == EvidenceIntegrityStatus.ABSENT_UNOBSERVED:
+            resolved_wal_class = WalClassificationStatus.ABSENT_UNOBSERVED
+        else:
+            resolved_wal_class = WalClassificationStatus.UNREADABLE_OR_FAILED
 
         if wal_artifact is not None:
             if not isinstance(wal_artifact, Artifact):
@@ -237,12 +271,17 @@ class EvidenceRegistry:
                 )
             if wal_artifact.artifact_id == main_artifact.artifact_id:
                 raise RegistryConsistencyError("WAL artifact cannot share main_artifact_id.")
-            if wal_artifact.storage_origin not in (
-                StorageOrigin.SQLITE_WAL_COMMITTED,
-                StorageOrigin.SQLITE_WAL_UNCOMMITTED,
+            if wal_artifact.artifact_id in self._claimed_sidecars:
+                raise DuplicateRegistrationError(
+                    f"WAL artifact {wal_artifact.artifact_id} is already claimed by group "
+                    f"{self._claimed_sidecars[wal_artifact.artifact_id]}."
+                )
+            if wal_artifact.storage_origin in (
+                StorageOrigin.SQLITE_MAIN,
+                StorageOrigin.SQLITE_SHM,
             ):
                 raise RegistryConsistencyError(
-                    f"WAL sidecar must have a WAL StorageOrigin, got {wal_artifact.storage_origin.value}."
+                    f"WAL sidecar cannot have storage_origin={wal_artifact.storage_origin.value}."
                 )
             if require_same_source_dir and main_source is not None:
                 wal_source = _metadata_value(wal_artifact, "source_path")
@@ -265,6 +304,11 @@ class EvidenceRegistry:
                 wal_artifact is not None and shm_artifact.artifact_id == wal_artifact.artifact_id
             ):
                 raise RegistryConsistencyError("SHM artifact ID must be distinct.")
+            if shm_artifact.artifact_id in self._claimed_sidecars:
+                raise DuplicateRegistrationError(
+                    f"SHM artifact {shm_artifact.artifact_id} is already claimed by group "
+                    f"{self._claimed_sidecars[shm_artifact.artifact_id]}."
+                )
             if shm_artifact.storage_origin != StorageOrigin.SQLITE_SHM:
                 raise RegistryConsistencyError(
                     f"SHM sidecar must have storage_origin=SQLITE_SHM, got {shm_artifact.storage_origin.value}."
@@ -295,13 +339,17 @@ class EvidenceRegistry:
             self.register_artifact(linked_main)
 
         for sidecar in (wal_artifact, shm_artifact):
-            if sidecar is not None and sidecar.artifact_id not in self._artifacts:
-                self.register_artifact(sidecar)
+            if sidecar is not None:
+                if sidecar.artifact_id not in self._artifacts:
+                    self.register_artifact(sidecar)
+                self._claimed_sidecars[sidecar.artifact_id] = main_artifact.artifact_id
 
         notes = [
             "Candidate sidecar relationship recorded from exact filename suffix and co-location; "
             "filename alone does not establish database binding.",
             "Absent WAL or SHM sidecars do not establish tampering or historical journal mode.",
+            "Committed/uncommitted WAL frame classification is deferred; raw WAL files are "
+            "recorded neutrally as PRESENT_UNINTERPRETED when present.",
         ]
         group = SqliteGroupRecord(
             main_artifact_id=main_artifact.artifact_id,
@@ -310,6 +358,7 @@ class EvidenceRegistry:
             shm_artifact_id=shm_artifact.artifact_id if shm_artifact is not None else None,
             wal_status=resolved_wal_status,
             shm_status=resolved_shm_status,
+            wal_classification_status=resolved_wal_class,
             present_roles=tuple(present_roles),
             relationship_notes=tuple(notes),
         )
@@ -344,6 +393,7 @@ __all__ = [
     "EvidenceRegistry",
     "RegistryConsistencyError",
     "SqliteGroupRecord",
+    "WalClassificationStatus",
     "discover_candidate_sidecars",
     "expected_sidecar_names",
     "is_exact_shm_sidecar_name",

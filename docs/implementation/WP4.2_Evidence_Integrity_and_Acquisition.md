@@ -3,7 +3,7 @@
 - **Package Version:** `0.1.0`
 - **Python Target:** `3.10.10` (`>=3.10,<3.11`)
 - **SQLite Library Observed:** `3.39.4`
-- **Implementation Status:** Implemented and verified for WP4.2 (`67 passed`).
+- **Implementation Status:** Audited and accepted for WP4.2 (`69 passed`).
 
 ---
 
@@ -70,7 +70,7 @@ Implemented in [`acquisition.py`](../../src/chronoforensics/core/acquisition.py)
 4. Flush, `os.fsync()`, and close the temporary file.
 5. Re-hash the temporary file (`destination_sha256`) and capture post-acquisition source metadata.
 6. Verify `source_stable` and `source_sha256 == destination_sha256`. On mismatch, instability, or I/O error, clean up the temporary file and return `FAILED` or `UNVERIFIED` with no published destination file.
-7. Publish atomically without overwriting (`os.link` + `os.unlink`, or existence-guarded `os.replace` fallback if hardlinks are unsupported), create `Artifact`, and emit `OperationAuditRecord`.
+7. Publish without overwriting (`os.link` + `os.unlink` on filesystems supporting hardlinks, which is kernel-atomic and race-safe; if `os.link` raises `FileExistsError`, `_publish_exclusive()` re-raises immediately). Only when hardlinks are unsupported (`OSError`/`NotImplementedError`/`PermissionError` other than `FileExistsError`) does it fall back to an existence-checked `os.replace`, which is explicitly documented as **not** race-safe against concurrent external writers. Create `Artifact`, and emit `OperationAuditRecord`.
 
 ---
 
@@ -100,9 +100,11 @@ Enforced by `validate_regular_evidence_file()`, `validate_safe_filename()`, `val
 Implemented in [`evidence_registry.py`](../../src/chronoforensics/core/evidence_registry.py) and [`sqlite_evidence.py`](../../src/chronoforensics/core/sqlite_evidence.py):
 
 - Identifies candidate sidecars using exact `<db_name>-wal` and `<db_name>-shm` filename matching and source-directory co-location (`discover_candidate_sidecars()`).
-- Registers independent `Artifact` records and independent SHA-256 hashes for each present member (`EvidenceRegistry.register_sqlite_group()`).
-- Rejects duplicate registrations (`DuplicateRegistrationError`), mismatched sidecar filenames, and cross-directory sidecars (`RegistryConsistencyError`).
+- Registers independent `Artifact` records and independent SHA-256 hashes for each present member (`EvidenceRegistry.register_sqlite_group()`), while preventing any single sidecar artifact from being claimed by multiple SQLite groups.
+- Tracks WAL semantic state separately via `WalClassificationStatus` (`ABSENT_UNOBSERVED`, `PRESENT_UNINTERPRETED`, `UNREADABLE_OR_FAILED`). Raw unparsed `-wal` files are stored with neutral `StorageOrigin.FILESYSTEM_ARTIFACT` and `WalClassificationStatus.PRESENT_UNINTERPRETED` instead of assuming all frames are committed or uncommitted (`SQLITE_WAL_UNCOMMITTED`), avoiding premature frame classification without modifying WP4.1 contracts.
+- Rejects duplicate registrations (`DuplicateRegistrationError`), mismatched sidecar filenames, incompatible member `StorageOrigin` tags, and cross-directory sidecars (`RegistryConsistencyError`).
 - Explicitly represents absent sidecars as `ABSENT_UNOBSERVED` without fabricating synthetic WAL or SHM artifacts.
+- `create_wal_aware_view()` validates exact sidecar filenames and `StorageOrigin` compatibility, and `_copy_and_verify_into_view()` validates regular source files and unlinks partial destination copies if SHA-256 verification fails.
 - **Forensic Caveats:**
   - Filename and co-location alone do not prove historical or cryptographic database binding.
   - Missing WAL or SHM sidecars do **not** establish tampering and do **not** prove the database was never used in WAL mode.
@@ -128,7 +130,7 @@ Implemented in [`evidence_registry.py`](../../src/chronoforensics/core/evidence_
 
 - **Binary Header Parsing:** Reads the first 100 bytes of the database (`read_sqlite_header()`) and first 32 bytes of any WAL file (`read_wal_header()`) in `'rb'` mode.
 - **Connection URI & Parameters:** `file:<disposable_db>?mode=ro` with `uri=True` (without `immutable=1`).
-- **Recorded Diagnostics:** `sqlite_version` (`sqlite3.sqlite_version`), `vfs` (`None`, noting Python stdlib `sqlite3` does not expose active VFS name), `uri_used`, `open_parameters`, `wal_detected`, `wal_interpreted`, `shm_present`, `PRAGMA database_list`, `PRAGMA journal_mode`, schema table/view inventory (`sqlite_master` + `PRAGMA table_info`), `PRAGMA integrity_check`, `errors`, and `limitations`.
+- **Recorded Diagnostics:** `sqlite_version` (`sqlite3.sqlite_version`), `vfs` (`None`, noting Python stdlib `sqlite3` does not expose active VFS name), `uri_used`, `open_parameters`, `wal_detected`, `wal_interpreted` (set `True` only when `not excludes_sidecars`, `wal_path` is present, no inspection errors occurred, `PRAGMA journal_mode == "wal"`, and either valid WAL header magic/format or a 0-byte WAL file is present), `shm_present`, `PRAGMA database_list`, `PRAGMA journal_mode`, schema table/view inventory (`sqlite_master` + `PRAGMA table_info`), `PRAGMA integrity_check`, `errors`, and `limitations`.
 - **Caveats:** Inspection results depend on the local SQLite version and opening parameters; `PRAGMA integrity_check` verifies structural B-tree/index consistency only and does not establish historical authenticity.
 
 ---
@@ -159,22 +161,31 @@ Executed inside `.venv` (`Python 3.10.10`, `pytest 9.2.0`):
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-- **Result:** `67 passed` (`0` failed, `0` skipped — `1` bootstrap test, `47` WP4.1 contract tests, and `19` WP4.2 core tests across `test_integrity.py`, `test_acquisition.py`, `test_evidence_registry.py`, and `test_sqlite_evidence.py`).
+- **Result:** `69 passed` (`0` failed, `0` skipped — `1` bootstrap test, `47` WP4.1 contract tests, and `21` WP4.2 core tests across `test_integrity.py`, `test_acquisition.py`, `test_evidence_registry.py`, and `test_sqlite_evidence.py`).
 - All fixtures are synthetic temporary files/SQLite databases; no real personal evidence was used.
 
 ---
 
-## 16. Known Limitations
+## 16. Independent Source Audit and Corrections
+
+1. **WP4.1 Test-Count Discrepancy Resolution:** Git diff verification (`78ab73d` vs `89f4a71`) and `pytest --collect-only -q` confirmed zero WP4.1 tests were removed, renamed, or weakened. Commit `78ab73d` originally contained `48` collected tests total (`1` bootstrap + `47` WP4.1 contracts), not `49` + `1`.
+2. **Neutral Unparsed WAL Classification:** Replaced premature `StorageOrigin.SQLITE_WAL_UNCOMMITTED` tagging of raw `-wal` files in `acquire_sqlite_group()` and `register_sqlite_group()` with neutral `StorageOrigin.FILESYSTEM_ARTIFACT` paired with `WalClassificationStatus.PRESENT_UNINTERPRETED` (or `ABSENT_UNOBSERVED` / `UNREADABLE_OR_FAILED`). Full commit-boundary/checksum/salt frame reconstruction remains explicitly deferred.
+3. **Publication & View Hardening:** Fixed `_publish_exclusive()` so `FileExistsError` re-raises immediately instead of entering the `os.replace` fallback; blocked shared-sidecar registration across distinct SQLite groups; added source file validation and failed-hash unlink cleanup in `_copy_and_verify_into_view()`; added sidecar filename and origin checks in `create_wal_aware_view()`; and tightened `wal_interpreted` reporting in `inspect_sqlite_view()`.
+
+---
+
+## 17. Known Limitations
 
 - **Synthetic validation only:** Tests validate behaviour against synthetic fixtures on Windows Python 3.10.10 / SQLite 3.39.4 and do not prove physical Android device behaviour or universal SQLite VFS behaviour across versions/platforms.
 - **No atomic filesystem snapshot:** Sequential file-by-file triad acquisition detects drift via pre/post metadata checks rather than claiming an atomic snapshot.
-- **WAL presence & classification:** WAL presence does not establish that all frames are committed; WP4.2 records basic WAL header/slot metadata only and tags raw unparsed WAL files conservatively as `SQLITE_WAL_UNCOMMITTED` until commit-boundary parsing is built.
+- **Publication fallback race caveat:** Where hardlinks (`os.link`) are unsupported by the host filesystem, the existence-checked `os.replace` fallback is not race-safe against external concurrent writers.
+- **WAL presence & classification:** WAL presence does not establish that all frames are committed or uncommitted; WP4.2 records basic WAL header/slot metadata only and classifies raw present WAL files as `WalClassificationStatus.PRESENT_UNINTERPRETED` (`StorageOrigin.FILESYSTEM_ARTIFACT`) until commit-boundary parsing is built.
 - **VFS observability:** Python stdlib `sqlite3` does not expose the underlying `sqlite3_vfs` name.
 - **Original WP2/WP3 docs unavailable:** Specific Android artefact schemas and WAL persistence/reboot behaviours remain deferred validation items.
 
 ---
 
-## 17. Deferred Work (WP4.3+)
+## 18. Deferred Work (WP4.3+)
 
 - **WP4.3:** Android artefact parsers (`mmssms.db`, Contacts Provider call logs, Chrome `History`, `NotificationHistory`, `UsageStats`, `batterystats.bin`).
 - **Later WPs:** Full commit-boundary-aware WAL frame/page reconstruction engine, timestamp normalization pipeline, clock/boot-session analysis, timeline/event graph, correlation rules, contradiction detection, competing hypotheses, and JSON Schema validation.

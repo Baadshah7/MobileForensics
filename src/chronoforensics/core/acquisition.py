@@ -127,15 +127,23 @@ def resolve_safe_destination_path(
 
 
 def _publish_exclusive(temp_path: Path, dest_path: Path) -> None:
-    """Publish ``temp_path`` to ``dest_path`` without overwriting any existing file."""
+    """Publish ``temp_path`` to ``dest_path`` without overwriting any existing file.
+
+    Uses ``os.link`` (kernel-atomic exclusive creation) where supported. If
+    hardlinks are unsupported by the filesystem, falls back to an
+    existence-checked ``os.replace`` (which is not race-safe against concurrent
+    external writers).
+    """
     if dest_path.exists() or dest_path.is_symlink():
         raise FileExistsError(
             f"Destination file already exists and will not be overwritten: {dest_path}"
         )
     try:
         os.link(temp_path, dest_path)
+    except FileExistsError:
+        raise
     except (OSError, NotImplementedError):
-        # Fallback when hardlinks are unsupported on the filesystem; still guard existence.
+        # Fallback only when hardlinks are unsupported by the filesystem.
         if dest_path.exists() or dest_path.is_symlink():
             raise FileExistsError(
                 f"Destination file already exists and will not be overwritten: {dest_path}"

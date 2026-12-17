@@ -11,6 +11,7 @@ import pytest
 
 from chronoforensics.contracts.enums import EvidenceIntegrityStatus, StorageOrigin
 from chronoforensics.core.acquisition import (
+    _publish_exclusive,
     acquire_file,
     resolve_safe_destination_path,
     validate_destination_dir,
@@ -209,3 +210,18 @@ def test_path_safety_traversal_and_symlink_rejection(tmp_path: Path) -> None:
 
     safe_dest = resolve_safe_destination_path(dst_dir, "good.db")
     assert safe_dest == (dst_dir / "good.db").resolve()
+
+
+def test_publish_exclusive_raises_without_fallback_on_file_exists(tmp_path: Path) -> None:
+    src_tmp = tmp_path / "staging.tmp"
+    existing_dest = tmp_path / "target.db"
+    src_tmp.write_bytes(b"new-bytes")
+    existing_dest.write_bytes(b"existing-evidence")
+
+    with mock.patch("chronoforensics.core.acquisition.os.replace") as mock_replace:
+        with pytest.raises(FileExistsError):
+            _publish_exclusive(src_tmp, existing_dest)
+        mock_replace.assert_not_called()
+
+    assert existing_dest.read_bytes() == b"existing-evidence"
+    assert src_tmp.exists()

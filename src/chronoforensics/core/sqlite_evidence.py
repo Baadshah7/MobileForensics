@@ -38,8 +38,11 @@ from chronoforensics.core.acquisition import (
 from chronoforensics.core.evidence_registry import (
     EvidenceRegistry,
     SqliteGroupRecord,
+    WalClassificationStatus,
     discover_candidate_sidecars,
     expected_sidecar_names,
+    is_exact_shm_sidecar_name,
+    is_exact_wal_sidecar_name,
 )
 from chronoforensics.core.integrity import (
     DEFAULT_CHUNK_SIZE,
@@ -50,6 +53,7 @@ from chronoforensics.core.integrity import (
     build_operation_audit_record,
     calculate_sha256,
     capture_file_metadata,
+    validate_regular_evidence_file,
 )
 
 _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
@@ -104,6 +108,7 @@ class SqliteGroupAcquisitionResult:
     group_stable: bool
     group_record: SqliteGroupRecord | None
     audit_record: OperationAuditRecord
+    wal_classification_status: WalClassificationStatus = WalClassificationStatus.ABSENT_UNOBSERVED
     limitations: tuple[str, ...] = ()
 
 
@@ -248,7 +253,7 @@ def acquire_sqlite_group(
     limitations = [
         "Sequential file-by-file acquisition is not an atomic filesystem snapshot.",
         "Absent WAL/SHM sidecars do not establish tampering or historical journal mode.",
-        "Raw -wal artifacts are conservatively tagged SQLITE_WAL_UNCOMMITTED; frame commit boundaries are not reconstructed in WP4.2.",
+        "Raw -wal files are recorded as FILESYSTEM_ARTIFACT with WalClassificationStatus.PRESENT_UNINTERPRETED; frame commit boundaries are deferred and not reconstructed in WP4.2.",
     ]
 
     try:
@@ -281,9 +286,9 @@ def acquire_sqlite_group(
         wal_res = acquire_file(
             candidates["wal"],
             destination_dir,
-            # Store raw WAL file conservatively under WAL_UNCOMMITTED? No: cannot assume all frames
-            # are committed or uncommitted; document clearly in limitations.
-            storage_origin=StorageOrigin.SQLITE_WAL_UNCOMMITTED,
+            # Preserve raw WAL as unparsed filesystem evidence; frame commit
+            # classification (committed vs uncommitted tail) is deferred beyond WP4.2.
+            storage_origin=StorageOrigin.FILESYSTEM_ARTIFACT,
             user_id=user_id,
             chunk_size=chunk_size,
             create_dest_dir=create_dest_dir,
@@ -316,6 +321,15 @@ def acquire_sqlite_group(
         if wal_res is not None
         else EvidenceIntegrityStatus.ABSENT_UNOBSERVED
     )
+    if wal_res is None:
+        wal_classification_status = WalClassificationStatus.ABSENT_UNOBSERVED
+    elif (
+        wal_res.acquired_artifact is not None
+        and wal_status == EvidenceIntegrityStatus.VERIFIED
+    ):
+        wal_classification_status = WalClassificationStatus.PRESENT_UNINTERPRETED
+    else:
+        wal_classification_status = WalClassificationStatus.UNREADABLE_OR_FAILED
     shm_status = (
         shm_res.integrity_status
         if shm_res is not None
@@ -349,6 +363,7 @@ def acquire_sqlite_group(
             shm_artifact=shm_art,
             wal_status=wal_status,
             shm_status=shm_status,
+            wal_classification_status=wal_classification_status,
         )
 
     out_ids = tuple(
@@ -387,6 +402,7 @@ def acquire_sqlite_group(
         group_stable=group_stable,
         group_record=group_record,
         audit_record=audit,
+        wal_classification_status=wal_classification_status,
         limitations=tuple(limitations),
     )
 
@@ -399,10 +415,11 @@ def _copy_and_verify_into_view(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> Path:
     """Copy an acquired working file into a view directory and verify its SHA-256."""
+    src_path = validate_regular_evidence_file(acquired_path)
     dest_path = resolve_safe_destination_path(
         view_dir, expected_artifact.logical_name, create_dir=False
     )
-    with open(acquired_path, "rb") as src, open(dest_path, "wb") as dst:
+    with open(src_path, "rb") as src, open(dest_path, "wb") as dst:
         while True:
             chunk = src.read(chunk_size)
             if not chunk:
@@ -412,6 +429,7 @@ def _copy_and_verify_into_view(
         os.fsync(dst.fileno())
     copied_digest = calculate_sha256(dest_path, chunk_size=chunk_size)
     if copied_digest != expected_artifact.sha256_digest:
+        dest_path.unlink(missing_ok=True)
         raise ValueError(
             f"View copy SHA-256 mismatch for {expected_artifact.logical_name}: "
             f"{copied_digest} != {expected_artifact.sha256_digest}"
@@ -482,6 +500,32 @@ def create_wal_aware_view(
         raise ValueError("acquired_wal_path and acquired_wal_artifact must be provided together.")
     if (acquired_shm_path is None) != (acquired_shm_artifact is None):
         raise ValueError("acquired_shm_path and acquired_shm_artifact must be provided together.")
+    if acquired_wal_artifact is not None:
+        if acquired_wal_artifact.storage_origin not in (
+            StorageOrigin.FILESYSTEM_ARTIFACT,
+            StorageOrigin.SQLITE_WAL_COMMITTED,
+            StorageOrigin.SQLITE_WAL_UNCOMMITTED,
+            StorageOrigin.UNKNOWN,
+        ):
+            raise ValueError(
+                "acquired_wal_artifact has incompatible storage_origin "
+                f"{acquired_wal_artifact.storage_origin.value}."
+            )
+        if not is_exact_wal_sidecar_name(
+            acquired_main_artifact.logical_name, acquired_wal_artifact.logical_name
+        ):
+            raise ValueError(
+                "acquired_wal_artifact.logical_name must match exact main DB '-wal' sidecar."
+            )
+    if acquired_shm_artifact is not None:
+        if acquired_shm_artifact.storage_origin != StorageOrigin.SQLITE_SHM:
+            raise ValueError("acquired_shm_artifact must have storage_origin=SQLITE_SHM.")
+        if not is_exact_shm_sidecar_name(
+            acquired_main_artifact.logical_name, acquired_shm_artifact.logical_name
+        ):
+            raise ValueError(
+                "acquired_shm_artifact.logical_name must match exact main DB '-shm' sidecar."
+            )
 
     resolved_dir = validate_destination_dir(wal_view_dir, create=create_dir)
     main_view_path = _copy_and_verify_into_view(
@@ -618,7 +662,19 @@ def inspect_sqlite_view(
                     ic_rows = conn.execute("PRAGMA integrity_check").fetchall()
                     integrity_results = tuple(str(r[0]) for r in ic_rows)
 
-                if not view.excludes_sidecars and view.wal_path is not None:
+                if (
+                    not view.excludes_sidecars
+                    and view.wal_path is not None
+                    and not errors
+                    and journal_mode == "wal"
+                    and (
+                        (
+                            wal_header_summary is not None
+                            and wal_header_summary.wal_format_version is not None
+                        )
+                        or os.lstat(view.wal_path).st_size == 0
+                    )
+                ):
                     wal_interpreted = True
             except sqlite3.Error as exc:
                 errors.append(f"SQLite read-only inspection failed: {exc}")
